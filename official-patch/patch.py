@@ -20,6 +20,7 @@ import re
 import sys
 
 HOOKS = "Lhgtv/preload/Hooks;"
+STATIC_STREAM = [False]   # 1.4.1.4 起：取地址入口是静态 (仓库, String, int, …)
 
 
 def die(msg):
@@ -100,8 +101,16 @@ def patch_method(text, start, end, before, after_call, label):
     if loc is None:
         die("方法没有 .locals（不支持 .registers 写法）")
     count = int(lines[loc].split()[1])
-    temp = f"v{count}"
-    lines[loc] = re.sub(r"\.locals \d+", f".locals {count + 1}", lines[loc])
+    head = re.match(r"\.method ([^\n]*?)\S+\(([^)]*)\)", method)
+    pregs = len(re.findall(r"\[*(?:L[^;]+;|[ZBCSIF])", re.sub(r"\[+[JD]", "I", head.group(2)))) + 2 * len(re.findall(r"(?<!\[)[JD]", re.sub(r"L[^;]+;", "", head.group(2))))
+    pregs += 0 if "static" in head.group(1).split() else 1
+    if before and count >= 1 and count + 1 + pregs > 16:
+        # 1.4.1.4：多加一个暂存器会把最后一个参数推到 v16，4 位元指令就放不下。
+        # 入口那几行还没有任何区域变数有值，直接借 v0 当暂存（只在入口用，不加 .locals）。
+        temp = "v0"
+    else:
+        temp = f"v{count}"
+        lines[loc] = re.sub(r"\.locals \d+", f".locals {count + 1}", lines[loc])
     out = []
     code_at = first_code_index(lines)
     for i, line in enumerate(lines):
@@ -297,7 +306,11 @@ def add_fix_hooks(files):
         fresh = [mm for mm in METHOD_RE.finditer(files[path]) if mm.start() == m.start()]
         if fresh:
             insert_at_method_start(files, path, fresh[0], "invoke-static/range {p0 .. p0}, " + HOOKS + "->repoCapture(Ljava/lang/Object;)V")
-    report(len(caps) > 0, f"失败时清记忆体里快取的播放地址（{len(caps)} 个入口）" if caps else "失败时清快取地址：找不到取地址的方法")
+    if not caps and STATIC_STREAM[0]:
+        # 1.4.1.4：取地址入口是静态 (仓库, String, int, …)，streamBefore 已经用 p0 记下内容仓库
+        report(True, "失败时清记忆体里快取的播放地址（静态取地址入口记下仓库）")
+    else:
+        report(len(caps) > 0, f"失败时清记忆体里快取的播放地址（{len(caps)} 个入口）" if caps else "失败时清快取地址：找不到取地址的方法")
 
 
 def tune_warm(files):
@@ -312,6 +325,15 @@ def tune_warm(files):
         nb, a = re.subn(r"const (v\d+), 0x46ea6000    # 30000\.0f", r"const \1, 0x47927c00    # 75000.0f", body)
         nb, b = re.subn(r"const-wide/16 (v\d+), 0x2710\n", r"const-wide/16 \1, 0xfa0\n", nb)
         nb, c = re.subn(r"const/4 (v\d+), 0x5(\s+if-ge v\d+, \1,)", r"const/4 \1, 0x7\2", nb)
+        if a == 1 and c == 0:
+            # 1.4.1.4：暖机分成两支（各自一个「每 10 秒重试」），上限 5 次的 const 放在前面两支共用，不紧接 if-ge
+            # （上面已把两支的 0x2710 都换成 0xfa0，b = 2）
+            hits5 = [mm for mm in re.finditer(r"const/4 (v\d+), 0x5\n", nb)
+                     if re.search(r"if-ge v\d+, " + mm.group(1) + r",", nb[mm.end():])]
+            if b in (1, 2) and len(hits5) == 1:
+                mm = hits5[0]
+                nb = nb[:mm.start()] + f"const/4 {mm.group(1)}, 0x7\n" + nb[mm.end():]
+                b = c = 1
         if a == 1 and b == 1 and c == 1:
             text = files[path]
             text = text[:m.start(5)] + nb + text[m.end(5):]
@@ -629,6 +651,44 @@ def main():
             stream = [s for s in find_methods_prefix(files, "Ljava/lang/String;I", stream_cls)
                       if not s[2] and any(c in files[s[0]][s[3]:s[4]] for c in chain)]
             print(f"stream core (static)={cores} chain={chain[len(cores):]}")
+            if not stream:
+                # 1.4.1.4 起：外层实例方法也被编译器改成静态 (仓库, String, int, …)，已经没有实例方法可挂。
+                # 改挂静态的 (仓库, String, int, …)：「仓库」= 链里至少 2 个方法共用的第一个参数类型（一路往下传的那个），
+                # 取其中最外层（没被同类型的其他方法呼叫）的那一个；p0 = 仓库、p1 = 集数 ID、p2 = 画质，寄存器位置和以前一样。
+                sig_re = re.compile(r"^(L[^;]+;)->([^(]+)\((L[^;]+;)Ljava/lang/String;I([^)]*)\)")
+                cands = [(c, m.group(3)) for c in chain[len(cores):] for m in [sig_re.match(c)] if m]
+                types = {}
+                for c, t in cands:
+                    types.setdefault(t, []).append(c)
+                repo_types = [t for t, cs in types.items() if len(cs) >= 2]
+                if len(repo_types) == 1:
+                    group = types[repo_types[0]]
+                    outer = []
+                    for c in group:
+                        call = c.split("->", 1)[0] + "->" + c.split("->", 1)[1].split(")")[0]
+                        called = False
+                        for o in group:
+                            if o == c: continue
+                            cls, rest = o.split("->", 1)
+                            name, desc = rest.split("(", 1)
+                            for path, text in files.items():
+                                if class_name(text) != cls: continue
+                                for m in METHOD_RE.finditer(text):
+                                    if m.group(2) == name and "(" + m.group(3) == "(" + desc.split(")")[0] and c in m.group(5):
+                                        called = True
+                        if not called:
+                            outer.append(c)
+                    if len(outer) == 1:
+                        cls, rest = outer[0].split("->", 1)
+                        name, desc = rest.split("(", 1)
+                        desc = desc.split(")")[0]
+                        for path, text in files.items():
+                            if class_name(text) != cls: continue
+                            for m in METHOD_RE.finditer(text):
+                                if m.group(2) == name and m.group(3) == desc and m.group(4) == stream_cls:
+                                    stream.append((path, name, True, m.start(), m.end()))
+                        STATIC_STREAM[0] = True
+                print(f"stream static entry: repo types={repo_types} picked={[s[1] for s in stream]}")
     ranges = find_methods(files, "JJ", range_cls, '"https://novel.snssdk.com/"')
     range_hook = True
     if not ranges:
@@ -637,7 +697,7 @@ def main():
         ranges = find_methods(files, "Ljava/lang/String;JJ", range_cls, '"https://novel.snssdk.com/"')
         range_hook = False
     details = find_methods(files, "Ljava/lang/String;", detail_cls)
-    if len(stream) != 1 or stream[0][2]:
+    if len(stream) != 1 or (stream[0][2] and not STATIC_STREAM[0]):
         die(f"取播放地址的方法应恰好 1 个且非静态，实际：{[(s[1], s[2]) for s in stream]}")
     if len(ranges) != 1 or ranges[0][2]:
         die(f"分段读取的方法应恰好 1 个且非静态，实际：{[(r[1], r[2]) for r in ranges]}")
@@ -695,8 +755,15 @@ def main():
 
     # 1.3.x：取地址方法多了 (long, 物件) 参数 → 先记下来，当场重取时照原样带回去
     sp, sname = stream[0][0], stream[0][1]
-    sm = [mm for mm in METHOD_RE.finditer(files[sp]) if mm.group(2) == sname and mm.group(3).startswith("Ljava/lang/String;I") and mm.group(4) == stream_cls]
-    if len(sm) == 1 and re.fullmatch(r"Ljava/lang/String;IJL[^;]+;", sm[0].group(3)):
+    if STATIC_STREAM[0]:
+        sm = [mm for mm in METHOD_RE.finditer(files[sp]) if mm.group(2) == sname and mm.group(4) == stream_cls and "static" in mm.group(1).split()
+              and re.match(r"L[^;]+;Ljava/lang/String;I", mm.group(3))]
+        if len(sm) == 1 and re.fullmatch(r"L[^;]+;Ljava/lang/String;IL[^;]+;L[^;]+;Z", sm[0].group(3)):   # 1.4.1.4：静态 (仓库, String, int, 播放物件, List, boolean)
+            insert_at_method_start(files, sp, sm[0], "invoke-static/range {p3 .. p5}, " + HOOKS + "->streamExtraObj(Ljava/lang/Object;Ljava/lang/Object;Z)V")
+            print("stream extra args captured (static L,L,Z)")
+        else:
+            report(False, "当场重取：静态取地址方法参数是 " + (sm[0].group(3) if sm else "?") + "，没认出来")
+    elif len(sm := [mm for mm in METHOD_RE.finditer(files[sp]) if mm.group(2) == sname and mm.group(3).startswith("Ljava/lang/String;I") and mm.group(4) == stream_cls]) == 1 and re.fullmatch(r"Ljava/lang/String;IJL[^;]+;", sm[0].group(3)):
         insert_at_method_start(files, sp, sm[0], "invoke-static/range {p3 .. p5}, " + HOOKS + "->streamExtra(JLjava/lang/Object;)V")
         print("stream extra args captured (J,L)")
     elif len(sm) == 1 and re.fullmatch(r"Ljava/lang/String;IJL[^;]+;L[^;]+;", sm[0].group(3)):   # 1.3.5：再多一个 List
