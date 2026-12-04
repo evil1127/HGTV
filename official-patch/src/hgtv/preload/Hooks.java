@@ -1099,6 +1099,20 @@ public final class Hooks {
                 }
             }
         }
+        // 1.4.1.4 起：取地址入口是静态 (仓库, String, int, 物件, List, boolean)，堆叠上是别的工具类
+        for (StackTraceElement e : st) {
+            Class<?> k;
+            try { k = Class.forName(e.getClassName(), false, repo.getClass().getClassLoader()); } catch (Throwable t) { continue; }
+            for (Method c : allMethods(k)) {
+                if (!c.getName().equals(e.getMethodName()) || !Modifier.isStatic(c.getModifiers())) continue;
+                Class<?>[] p = c.getParameterTypes();
+                if (p.length < 3 || p[0].isPrimitive() || !p[0].isInstance(repo) || p[1] != String.class || p[2] != int.class) continue;
+                if (!resultType.isAssignableFrom(c.getReturnType())) continue;
+                boolean shape = true;
+                for (int i = 3; shape && i < p.length; i++) if (p[i].isPrimitive() && !(i == p.length - 1 && p[i] == boolean.class)) shape = false;
+                if (shape) { c.setAccessible(true); fetchMethod = c; return c; }
+            }
+        }
         return null;
     }
 
@@ -1127,10 +1141,16 @@ public final class Hooks {
                     Object r;
                     try {
                         int np = m.getParameterTypes().length;
-                        if (call.length != np + 1) { ev("当场重取：取地址参数对不上（要 " + np + " 个，记到 " + (call.length - 1) + " 个），交给作者重取"); return; }
-                        Object[] args = new Object[np];
-                        System.arraycopy(call, 1, args, 0, np);
-                        r = m.invoke(call[0], args);
+                        if (Modifier.isStatic(m.getModifiers())) {
+                            // 静态入口：第一个参数就是仓库，call 整组照原样带回去
+                            if (call.length != np) { ev("当场重取：取地址参数对不上（要 " + np + " 个，记到 " + call.length + " 个），交给作者重取"); return; }
+                            r = m.invoke(null, call.clone());
+                        } else {
+                            if (call.length != np + 1) { ev("当场重取：取地址参数对不上（要 " + np + " 个，记到 " + (call.length - 1) + " 个），交给作者重取"); return; }
+                            Object[] args = new Object[np];
+                            System.arraycopy(call, 1, args, 0, np);
+                            r = m.invoke(call[0], args);
+                        }
                     }
                     catch (Throwable e) { ev("当场重取地址失败：" + rootMessage(e)); return; }
                     if (r == null) return;
