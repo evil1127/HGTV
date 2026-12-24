@@ -215,8 +215,37 @@ def tune_buffer(files):
                 path.write_text(text, encoding="utf-8"); files[path] = text; done += 1
                 report(True, "播放缓冲加大（整集 / 卡住后先存 6 秒 / 64 MB）")
             break
+    if done == 0 and _tune_buffer_profile(files):
+        done = 1
+        report(True, "播放缓冲加大（整集 / 卡住后先存 6 秒 / 64 MB；低阶装置容量不变）")
     if done == 0:
         report(False, "播放缓冲加大：没找到缓冲设定")
+
+
+def _tune_buffer_profile(files):
+    """1.3.x 起电视版改用 TvBufferProfile（low-end / fast / balanced / slow-network 四档，fast 只存 10 秒）。
+    - 建构子入口把 min / max / 容量换成 Hooks.buffer() 的值（依档名，low-end 不加容量）；
+    - 卡住后续播门槛写死在建 LoadControl 的方法里：2 秒 → 6 秒。两处都认出来才动手。"""
+    prof = [p for p, x in files.items() if '"TvBufferProfile(name="' in x]
+    if len(prof) != 1:
+        return False
+    pcls = class_name(files[prof[0]])
+    ctor = method_bodies(files, lambda p, x, m: p == prof[0] and m.group(2) == "<init>" and m.group(3) == "IIILjava/lang/String;")
+    ctl = method_bodies(files, lambda p, x, m: pcls in m.group(3) and '"bufferForPlaybackAfterRebufferMs"' in m.group(5) and '"maxBufferMs"' in m.group(5))
+    if len(ctor) != 1 or len(ctl) != 1:
+        return False
+    path, m = ctl[0]
+    nb, n = re.subn(r"const/16 (v\d+), 0x7d0\b(?=\s+const-string v\d+, \"bufferForPlaybackAfterRebufferMs\")", r"const/16 \1, 0x1770", m.group(5))
+    if n != 1:
+        return False
+    text = files[path]
+    text = text[:m.start(5)] + nb + text[m.end(5):]
+    path.write_text(text, encoding="utf-8"); files[path] = text
+    path, m = ctor[0]
+    code = "\n\n    ".join(f"invoke-static {{p4, p{i}}}, {HOOKS}->buffer{k}(Ljava/lang/String;I)I\n\n    move-result p{i}"
+                         for i, k in ((1, "Min"), (2, "Max"), (3, "Bytes")))
+    insert_at_method_start(files, path, m, code)
+    return True
 
 REPORT = []
 
@@ -447,6 +476,10 @@ def auto_retry_forever(files):
     1) 作者「已自动重试 3 次」的计数器每次检查前压回 2，永远不会走到「按确定键重试」画面；
     2) 作者重取播放地址的上限 4 次 → 30 次；
     3) 自动重试的等待 3 / 6 / 12 秒 → 一律 2 秒（计数压在 2 之后原本会每次都等 12 秒）。"""
+    if any('"ShowPassiveHint"' in x for x in files.values()):
+        n = _auto_retry_hint(files)
+        report(n[0], "自动重试不停（作者重试用完后不必按「重试」，自动接着试；最多 30 轮）：电视 " + ("✓" if n[0] else "✗") + "、手机平板 " + ("✓" if n[1] else "✗"))
+        return
     ok1 = ok2 = False
     hits = method_bodies(files, lambda p, x, m: "\\u5df2\\u81ea\\u52a8\\u91cd\\u8bd5 3 \\u6b21" in m.group(5))
     if len(hits) == 1:
@@ -486,6 +519,32 @@ def auto_retry_forever(files):
         ok2 = _giveup_limit_13(files)
     report(ok1 and ok2, "自动重试不停（不用手动按重试；每次等 2 秒；重取地址上限 4 → 30 次）" + ("" if ok1 and ok2 else f"：自动重试计数 {'✓' if ok1 else '✗'}、重取上限 {'✓' if ok2 else '✗'}"))
 
+
+
+def _auto_retry_hint(files):
+    """1.4.x：每一层重试 3 次，用完就显示提示 + 「重试」按钮（ShowPassiveHint）等人按。
+    提示方法的签名是 (播放页, 文字, 重试动作)，在入口把「重试动作」交给 Hooks.autoRetry，提示还在就自动执行。回传 [电视, 手机]。"""
+    hint = [class_name(x) for x in files.values() if '"ShowPassiveHint"' in x]
+    out = []
+    for act in ("Lcom/hgtv/star/tv/TvMainActivity;", "Lcom/hgtv/star/phone/PhonePlayerActivity;"):
+        # 由「依决策动作」的方法（用到 ShowPassiveHint）往下找它呼叫的提示方法
+        pat = re.compile(r"invoke-static \{[^}]+\}, (L[^;]+;)->(\w+)\(" + re.escape(act) + r"Ljava/lang/String;(L[^;]+;)\)V")
+        targets = set()
+        for p, m in method_bodies(files, lambda p, x, m: len(hint) == 1 and m.group(3).startswith(act + "Ljava/lang/Throwable;") and hint[0] + "->" in m.group(5)):
+            targets |= set(pat.findall(m.group(5)))
+        done = False
+        # 手机版的提示是一张卡片，要知道它还在不在：挂在作者设定卡片的方法上（名字没被混淆）
+        card = method_bodies(files, lambda p, x, m: class_name(x) == act and m.group(2).startswith("setErrorCard$") and m.group(3) == "Landroid/view/View;")
+        if len(targets) == 1 and ("/phone/" not in act or len(card) == 1):
+            cls, name, cb = targets.pop()
+            hits = method_bodies(files, lambda p, x, m: m.group(2) == name and m.group(3) == act + "Ljava/lang/String;" + cb and class_name(x) == cls)
+            if len(hits) == 1:
+                insert_at_method_start(files, hits[0][0], hits[0][1], "invoke-static/range {p0 .. p2}, " + HOOKS + "->autoRetry(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V")
+                if card:
+                    insert_at_method_start(files, card[0][0], card[0][1], "invoke-static {p1}, " + HOOKS + "->errorCard(Ljava/lang/Object;)V")
+                done = True
+        out.append(done)
+    return out
 
 
 def _auto_retry_13(files):
@@ -570,6 +629,11 @@ def hook_seamless(files, reader_path):
 
 def no_quality_down(files):
     """不自动降画质：作者的「降档」预算（QUALITY_DOWN，原本 2 次）改成 0 次；同画质重建（SAME_QUALITY_REBUILD）照旧。"""
+    lower = [class_name(x) for x in files.values() if '"LowerQuality(targetQuality=' in x]
+    if len(lower) == 1:
+        ok = _no_lower_on_parse(files, lower[0])
+        report(ok, "不自动降画质（读取 / 解析失败一律同画质重取；只有装置真的解不动时才降，否则会黑屏）" + ("" if ok else "：找不到解析失败的降档点"))
+        return
     enum = [p for p, x in files.items() if '"QUALITY_DOWN"' in x and '"SAME_QUALITY_REBUILD"' in x]
     ok = False
     if len(enum) == 1:
@@ -586,20 +650,80 @@ def no_quality_down(files):
     report(ok, "不自动降画质（降档预算 2 → 0，出错改用同画质重建 / 换线路重试）" + ("" if ok else "：找不到降档预算"))
 
 
-def remove_tamper_dialog(files):
+def _no_lower_on_parse(files, lower_cls):
+    """1.4.x：卡住（BUFFER）/ 断网本来就不降档；但「解析失败」（PARSE，多半是坏节点给了坏资料）第 2 次会降。
+    决策方法依错误类别 packed-switch，找出 PARSE 那一格，把「有更低画质就降」改成直接走同画质重取。"""
+    kinds = [x for x in files.values() if '"FORMAT_EXCEEDS"' in x and '"NON_RETRYABLE"' in x]
+    if len(kinds) != 1:
+        return False
+    names = [n for n in re.findall(r'const-string v\d+, "([A-Z_]+)"', kinds[0])]
+    hits = method_bodies(files, lambda p, x, m: "new-instance" in m.group(5) and lower_cls + "-><init>(I)V" in m.group(5) and ".packed-switch 0x0" in m.group(5))
+    if "PARSE" not in names or len(hits) != 1:
+        return False
+    path, m = hits[0]
+    body = m.group(5)
+    table = re.search(r"\.packed-switch 0x0\n(.*?)\.end packed-switch", body, re.S).group(1).split()
+    if len(table) != len(names):
+        return False
+    label = table[names.index("PARSE")]
+    seg = re.search(r"\n    " + re.escape(label) + r"\n.*?(?=\n    :pswitch_)", body, re.S)
+    if not seg:
+        return False
+    # 这一格最后落到的标签就是「维持原动作（重新取地址）」
+    new, n = re.subn(r"if-eqz v\d+, (:cond_\w+)(\n\s*new-instance v\d+, " + re.escape(lower_cls) + r")", r"goto/16 \1\2", seg.group(0))
+    if n != 1:
+        return False
+    text = files[path]
+    body = body[:seg.start()] + new + body[seg.end():]
+    text = text[:m.start(5)] + body + text[m.end(5):]
+    path.write_text(text, encoding="utf-8"); files[path] = text
+    return True
+
+
+def remove_tamper_dialog(files, root):
     """移除作者内建的「非正版应用」防二次打包弹窗。
     预载版一定改了包名 / 签名，开 App 必定弹这个不可取消的框，挡住使用。
-    靠弹窗标题「非正版应用」这个固定中文字串认出那支方法（apktool 会把中文输出成 \\uXXXX），
-    直接在方法开头插 return-void 让它整支不做事。这支只负责弹窗，对播放没有任何影响。
-    - 版本里有这个弹窗 → 必须成功移除；认不出（0 支或多支）就直接失败，宁可不出包。
-    - 版本里根本没有这个弹窗 → 当作上游已拿掉，跳过。"""
+    直接在弹窗方法开头插 return-void 让它整支不做事。这支只负责弹窗，对播放没有任何影响。
+    认法（符合任一项，而且方法里真的有建 AlertDialog）：
+    - 标题 / 内文直接写在程式里（apktool 会把中文输出成 \\uXXXX；1.4.2.4 以前）
+    - 文字搬进 res/values*/strings.xml，程式里只剩资源编号（1.4.2.5 起标题是这样）
+    保险：认不出弹窗、但「读自己签名」的检查或弹窗文字还在 → 直接失败，宁可不出包，不再误报「没有」。"""
+    keys = ("非正版应用", "非正版應用", "二次打包")
+
     def esc(s):
         return "".join(f"\\u{ord(c):04x}" for c in s)
-    title = esc("非正版应用")
-    if not any(title in x for x in files.values()):
+    needles = [esc(k) for k in keys]
+
+    # 含关键字的字串资源名称 → 资源编号
+    names = set()
+    for xml in root.glob("res/values*/strings.xml"):
+        for name, value in re.findall(r'<string name="([^"]+)"[^>]*>(.*?)</string>', xml.read_text(encoding="utf-8"), re.S):
+            if any(k in value for k in keys):
+                names.add(name)
+    ids = set()
+    public = root / "res/values/public.xml"
+    if names and public.exists():
+        for tag in re.findall(r'<public [^>]*type="string"[^>]*>', public.read_text(encoding="utf-8")):
+            name = re.search(r'name="([^"]+)"', tag)
+            rid = re.search(r'id="(0x[0-9a-f]+)"', tag)
+            if name and rid and name.group(1) in names:
+                ids.add(rid.group(1))
+    id_re = re.compile(r"\bconst(?:/high16)? [vp]\d+, (?:" + "|".join(sorted(ids)) + r")\b") if ids else None
+
+    def has_text(body):
+        return any(n in body for n in needles) or bool(id_re and id_re.search(body))
+
+    hits = method_bodies(files, lambda p, x, m: m.group(4) == "V"
+                         and "Landroid/app/AlertDialog$Builder;-><init>" in m.group(5) and has_text(m.group(5)))
+    if not hits:
+        left = bool(names) or any(has_text(x) for x in files.values())
+        # 只认同时比对作者包名的签名检查（友盟等 SDK 也会读签名，不算）
+        check = method_bodies(files, lambda p, x, m: m.group(4) == "Z" and '"com.hgtv.star"' in m.group(5)
+                              and re.search(r"PackageInfo;->(?:signatures|signingInfo):", m.group(5)))
+        if left or check:
+            die("防二次打包弹窗：文字或签名检查还在，但认不出弹窗方法（作者又改写法了），停工")
         report(True, "防二次打包弹窗：这个版本没有，略过")
         return
-    hits = method_bodies(files, lambda p, x, m: title in m.group(5))
     if len(hits) != 1:
         die(f"防二次打包弹窗：认出 {len(hits)} 支方法（预期 1 支），不敢乱改，停工")
     path, m = hits[0]
@@ -787,7 +911,7 @@ def main():
     auto_retry_forever(files)
     hook_seamless(files, ranges[0][0])
     no_quality_down(files)
-    remove_tamper_dialog(files)
+    remove_tamper_dialog(files, root)
 
     # 与官方版隔离：官方把登录态 / 设备身份镜像到 /sdcard/.hgtv（重装恢复用），
     # 两个 App 共用就会把官方的登录带进预载版。预载版改用自己的目录，默认保持匿名。
