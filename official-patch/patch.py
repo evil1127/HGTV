@@ -731,11 +731,45 @@ def remove_tamper_dialog(files, root):
     report(True, "已移除「非正版应用」防二次打包弹窗")
 
 
+def redirect_updater(files, package, repo):
+    """App 内更新改查自己的修补版（repo 的 Releases），以后在电视上按「更新」就好，不用接 ADB。
+    作者的流程：抓最新版的 update.json → 比 versionCode → 下载 APK 核对大小与 sha256 → 叫系统安装。
+    - 两个网址改成自己的仓库，直连 GitHub（不绕代理）；标签 / 档名规则放行 preload- 与 preload_；
+    - 安装时指定的包名改成修补版的（不改的话系统会拒装）。
+    五处都认出来才动手，否则维持原样只警告。"""
+    old = "https://gh-proxy.org/https://github.com/pan8664716/HGTV/releases/"
+    new = f"https://github.com/{repo}/releases/"
+    edits = [('"' + old + 'latest/download/update.json"', '"' + new + 'latest/download/update.json"'),
+             ('"' + old + 'download"', '"' + new + 'download"'),
+             ('"v?[0-9][0-9A-Za-z.+-]{0,80}"', '"(?:preload-|v)?[0-9][0-9A-Za-z.+-]{0,80}"'),
+             ('"HGTV_[0-9][0-9A-Za-z.+-]{0,80}\\\\.apk"', '"HGTV_(?:preload_)?[0-9][0-9A-Za-z.+-]{0,80}\\\\.apk"')]
+    plan = []
+    for a, b in edits:
+        hits = [p for p, x in files.items() if a in x]
+        if len(hits) != 1 or files[hits[0]].count(a) != 1:
+            report(False, "App 内更新改查修补版：作者的更新程式改写法了，这版要手动装")
+            return
+        plan.append((hits[0], a, b))
+    inst = method_bodies(files, lambda p, x, m: "Landroid/content/pm/PackageInstaller;->createSession(" in m.group(5) and '"com.hgtv.star"' in m.group(5))
+    if len(inst) != 1:
+        report(False, "App 内更新改查修补版：找不到安装时指定包名的地方，这版要手动装")
+        return
+    path, m = inst[0]
+    text = files[path]
+    text = text[:m.start(5)] + m.group(5).replace('"com.hgtv.star"', f'"{package}"') + text[m.end(5):]
+    path.write_text(text, encoding="utf-8"); files[path] = text
+    for path, a, b in plan:
+        text = files[path].replace(a, b)
+        path.write_text(text, encoding="utf-8"); files[path] = text
+    report(True, "App 内更新改查修补版（电视上直接按更新，不用接 ADB）")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root")
     ap.add_argument("--package", default="com.hgtv.star.preload")
     ap.add_argument("--label", default="HGTV 预载版")
+    ap.add_argument("--repo", default="evil1127/HGTV", help="App 内更新要查的仓库")
     args = ap.parse_args()
     root = pathlib.Path(args.root)
     files = {p: p.read_text(encoding="utf-8") for p in smali_files(root)}
@@ -912,6 +946,7 @@ def main():
     hook_seamless(files, ranges[0][0])
     no_quality_down(files)
     remove_tamper_dialog(files, root)
+    redirect_updater(files, args.package, args.repo)
 
     # 与官方版隔离：官方把登录态 / 设备身份镜像到 /sdcard/.hgtv（重装恢复用），
     # 两个 App 共用就会把官方的登录带进预载版。预载版改用自己的目录，默认保持匿名。
@@ -940,8 +975,10 @@ def main():
     mtext, n = re.subn(r'(<application[^>]*?android:label=")[^"]*(")', lambda m: m.group(1) + args.label + m.group(2), mtext, count=1)
     if n != 1:
         print("::warning::application 的 label 不是写死的字串，名称沿用官方")
+    # 安装更新用的 FileProvider：作者在程式里用「包名.update_provider」找它，所以要用新包名开头，不能只在后面加字
+    mtext = mtext.replace('android:authorities="com.hgtv.star.update_provider"', f'android:authorities="{args.package}.update_provider"')
     if 'android:authorities="' in mtext:
-        mtext = re.sub(r'android:authorities="([^"]+)"', lambda m: f'android:authorities="{m.group(1)}.preload"', mtext)
+        mtext = re.sub(r'android:authorities="([^"]+)"', lambda m: m.group(0) if m.group(1).startswith(args.package + ".") else f'android:authorities="{m.group(1)}.preload"', mtext)
     # androidx 自动宣告的「包名.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION」也要跟着改名，
     # 否则和作者版装在同一台时会 INSTALL_FAILED_DUPLICATE_PERMISSION（执行时 androidx 本来就用新包名拼这个权限）。
     mtext, n = re.subn(r'com\.hgtv\.star\.([A-Z0-9_]+_PERMISSION)', lambda m: f"{args.package}.{m.group(1)}", mtext)
