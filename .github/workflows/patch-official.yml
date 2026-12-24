@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           java -jar apktool.jar d -b -f -o work in/*.apk
-          python3 official-patch/patch.py work
+          python3 official-patch/patch.py work --repo "${{ github.repository }}"
 
       - name: 编译预载模块
         if: steps.pick.outputs.skip != 'true'
@@ -135,11 +135,30 @@ jobs:
             echo
             echo "每次打包都另存一份带时间的 APK（例如 ${dated}），新版有问题可以装回旧的。"
           } > notes.md
+          # App 内更新用的清单：格式与作者相同（packageName 是作者程式写死要核对的值，不能改）
+          mkdir -p upstream
+          gh release download "$tag" -R "$UPSTREAM" --pattern update.json --dir upstream || true
+          TAG="$tag" python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          y = pathlib.Path("work/apktool.yml").read_text(encoding="utf-8")
+          apk = pathlib.Path(os.environ["OUT"])
+          up = pathlib.Path("upstream/update.json")
+          notes = json.loads(up.read_text(encoding="utf-8")).get("notes", "") if up.exists() else ""
+          data = {
+              "schema": 1, "packageName": "com.hgtv.star",
+              "versionName": re.search(r"versionName: (.*)", y).group(1).strip().strip("'\""),
+              "versionCode": int(re.search(r"versionCode: '?(\d+)", y).group(1)),
+              "minSdk": 19, "tag": "preload-" + os.environ["TAG"], "notes": notes,
+              "apk": {"name": apk.name, "size": apk.stat().st_size, "sha256": hashlib.sha256(apk.read_bytes()).hexdigest()},
+          }
+          pathlib.Path("update.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+          cat update.json
           if gh release view "preload-$tag" >/dev/null 2>&1; then
-            gh release upload "preload-$tag" "$OUT" "$dated" --clobber
+            gh release upload "preload-$tag" "$OUT" "$dated" update.json --clobber
             gh release edit "preload-$tag" --title "修补版 ${tag}" --notes-file notes.md
           else
-            gh release create "preload-$tag" "$OUT" "$dated" --title "修补版 ${tag}" --notes-file notes.md
+            gh release create "preload-$tag" "$OUT" "$dated" update.json --title "修补版 ${tag}" --notes-file notes.md
           fi
 
       - uses: actions/upload-artifact@v4
