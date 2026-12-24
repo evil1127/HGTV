@@ -840,6 +840,92 @@ public final class Hooks {
         } catch (Throwable t) { log("onFailure hook failed: " + rootMessage(t)); }
     }
 
+    // ───────────── 播放缓冲（TvBufferProfile 建构子） ─────────────
+
+    /** 至少存 90 秒（短剧约一集）。 */
+    public static int bufferMin(String profile, int ms) { return Math.max(ms, 90_000); }
+
+    public static int bufferMax(String profile, int ms) { return Math.max(ms, 120_000); }
+
+    /** 容量 64 MB；作者判定为低阶装置（low-end）时不加，避免记忆体不足。 */
+    public static int bufferBytes(String profile, int bytes) {
+        return "low-end".equals(profile) ? bytes : Math.max(bytes, 64 * 1024 * 1024);
+    }
+
+    // ───────────── 自动重试（作者重试用完、显示「重试」按钮时） ─────────────
+
+    private static final int AUTO_RETRY_MAX = 30;
+    private static final long AUTO_RETRY_RESET_MS = 10 * 60_000L;
+    private static android.os.Handler retryHandler;
+    private static String retryId;
+    private static int retryCount;
+    private static long retryLast;
+    private static Object phoneCard;
+
+    /** 插在手机播放页设定错误卡片的方法最前面（null = 卡片收掉了）。 */
+    public static void errorCard(Object card) { phoneCard = card; }
+
+    /** 插在作者「显示重试提示」的方法最前面（主执行绪）。action = 按下「重试」会执行的动作。 */
+    public static void autoRetry(final Object page, String message, final Object action) {
+        try {
+            if (!(page instanceof android.app.Activity) || action == null) return;
+            long now = System.currentTimeMillis();
+            String id = curPlayId;
+            boolean same = id == null ? retryId == null : id.equals(retryId);
+            if (!same || now - retryLast > AUTO_RETRY_RESET_MS) retryCount = 0;
+            retryId = id;
+            retryLast = now;
+            if (retryCount >= AUTO_RETRY_MAX) { ev("自动重试已满 " + AUTO_RETRY_MAX + " 轮，停下来等人按"); return; }
+            // 前 5 轮等 2 秒，之后等 10 秒，别一直敲平台
+            final long wait = retryCount < 5 ? 2_000L : 10_000L;
+            if (retryHandler == null) retryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            retryHandler.removeCallbacksAndMessages(null);
+            // 等作者把提示画完，再记下「现在这个提示」，之后才分得出它还在不在
+            retryHandler.post(new Runnable() {
+                @Override public void run() {
+                    final Object token = hintToken(page, action);
+                    if (token == null) return;
+                    retryHandler.postDelayed(new Runnable() {
+                        @Override public void run() { fireRetry((android.app.Activity) page, action, token, this); }
+                    }, wait);
+                }
+            });
+        } catch (Throwable t) { log("autoRetry failed: " + rootMessage(t)); }
+    }
+
+    private static void fireRetry(android.app.Activity page, Object action, Object token, Runnable self) {
+        try {
+            // 使用者已离开、换集或自己按了重试 → 提示不在了，什么都不做
+            if (page.isFinishing() || hintToken(page, action) != token) return;
+            // 切到别的 App 或正开着选单：先等着，回来再试
+            if (!page.hasWindowFocus()) { retryHandler.postDelayed(self, 2_000L); return; }
+            for (Class<?> i : action.getClass().getInterfaces()) {
+                for (Method m : i.getMethods()) {
+                    if (m.getParameterTypes().length != 0) continue;
+                    retryCount++;
+                    retryLast = System.currentTimeMillis();
+                    ev("自动重试第 " + retryCount + " 轮（不用手动按）");
+                    m.setAccessible(true);
+                    m.invoke(action);
+                    return;
+                }
+            }
+        } catch (Throwable t) { log("fireRetry failed: " + rootMessage(t)); }
+    }
+
+    /** 画面上目前这个提示的代表物：电视版是播放页记着的重试动作，手机版是错误卡片。提示不在了就是 null。 */
+    private static Object hintToken(Object page, Object action) {
+        try {
+            if (page.getClass().getName().contains(".phone.")) return phoneCard;
+            for (Field f : page.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || !f.getType().isInterface() || !f.getType().isInstance(action)) continue;
+                f.setAccessible(true);
+                if (f.get(page) == action) return action;
+            }
+        } catch (Throwable t) { log("hintToken failed: " + rootMessage(t)); }
+        return null;
+    }
+
     /** 播放失败 → 画面提示的「问题」文字（繁体）。 */
     private static String osdProblem(String stage, Throwable error) {
         String m = error == null ? "" : rootMessage(error);
